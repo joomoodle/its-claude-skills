@@ -31,10 +31,10 @@ Migración completa SQL Server → PostgreSQL (Cloud SQL) en proyectos .NET EF C
 
 Cubre:
 - Cambios de NuGet y configuración EF Core (Npgsql, UseSnakeCaseNamingConvention, ConfigureConventions)
-- Roles y esquema Flyway (db_creator, usr_app_role, V001/V003)
+- Roles y esquema Flyway (db_creator, usr_app_role, V001 y dónde van los permisos)
 - Script Python de migración de datos (to_snake, coerciones de tipos, SKIP_SQL_TABLES)
 - CI/CD GitLab con Cloud SQL Auth Proxy
-- Runbook operacional y checklist de 16 puntos
+- Runbook operacional y checklist de 24 puntos
 
 Ver: [skills/migrate-sqlserver-pg/SKILL.md](skills/migrate-sqlserver-pg/SKILL.md)
 

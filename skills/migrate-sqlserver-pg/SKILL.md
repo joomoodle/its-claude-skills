@@ -14,6 +14,7 @@ Cubre: cambios de código, esquema Flyway, script Python de datos, CI/CD y runbo
 4. **No usar `RETURNS SETOF RECORD` en funciones PG** — usar `RETURNS TABLE(...)`.
 5. **No concatenar input del usuario en queries** — CA2100/CA3001. Siempre parámetros.
 6. **No agregar `GRANT <rol> TO <usuario>`** en migraciones Flyway. Es paso manual del DBA con superusuario.
+6b. **No crear migraciones de grants** (`V00N__grant_permissions.sql` y parecidas). Los permisos los resuelven el archivo de roles (default privileges) y el bloque final de `V001`; una migración extra es una tercera copia del mismo bloque, corriendo además como `db_creator` y no como superusuario. El caso que pretende cubrir (ambiente con baseline) es paso manual del DBA — ver 2.6. Excepción: `GRANT EXECUTE` en repeatables (ver 2.5), porque la función nace en el `R__`.
 7. **NO cambiar `DateTime.Now` a `DateTime.UtcNow`** en el código de negocio.
 8. **Todo archivo repeatable (`R__*.sql`) que cree una función o procedimiento PL/pgSQL debe terminar con `GRANT EXECUTE` explícito a `usr_app_role`.**
    Flyway corre con `SET ROLE db_creator` (vía `initSql`), así que los objetos quedan bajo ese owner. El usuario de la API pertenece a `usr_app_role`, no a `db_creator` — sin el grant no puede ejecutar las funciones.
@@ -45,13 +46,58 @@ No usar `AppContext.SetSwitch("Npgsql.EnableLegacyTimestampBehavior", true)`.
 protected override void ConfigureConventions(ModelConfigurationBuilder configurationBuilder)
 {
     configurationBuilder.Properties<DateTime>()
-        .HaveColumnType("timestamp without time zone");
+        .HaveColumnType("timestamp without time zone")
+        .HaveConversion<UnspecifiedKindDateTimeConverter>();
     configurationBuilder.Properties<DateTime?>()
-        .HaveColumnType("timestamp without time zone");
+        .HaveColumnType("timestamp without time zone")
+        .HaveConversion<UnspecifiedKindDateTimeConverter>();
 }
 ```
 
 Esto evita el error `Cannot write DateTime with Kind=Local to PostgreSQL type 'timestamp with time zone'`.
+
+**El convertidor es obligatorio**, no opcional: sin él, cualquier `DateTime` con `Kind=Utc` revienta al
+guardar o al usarse como parámetro de un `Where` (`Cannot write DateTime with Kind=UTC to PostgreSQL type
+'timestamp without time zone'`). Llega así, por ejemplo, toda fecha que el frontend manda en JSON con `Z`
+(`JSON.stringify` de un `Date`) y que Newtonsoft/System.Text.Json deserializa. SqlClient ignoraba el `Kind`,
+por eso en SQL Server nunca falló. El convertidor conserva la hora tal cual (lo mismo que guardaba SQL Server):
+
+```csharp
+using Microsoft.EntityFrameworkCore.Storage.ValueConversion;
+
+/// <summary>Para columnas 'timestamp without time zone': conserva la hora y quita el Kind.</summary>
+public sealed class UnspecifiedKindDateTimeConverter : ValueConverter<DateTime, DateTime>
+{
+    public UnspecifiedKindDateTimeConverter()
+        : base(
+            value => DateTime.SpecifyKind(value, DateTimeKind.Unspecified),
+            value => value)
+    {
+    }
+}
+```
+
+No resolverlo modificando el ChangeTracker: EF ignora asignar un `DateTime` que solo difiere en `Kind`
+(`DateTime.Equals` no compara `Kind`), así que el valor UTC llega intacto a Npgsql.
+
+### 1.3.1 Zona horaria: `GETDATE()` vs PostgreSQL
+
+Verificar la zona del SQL Server origen antes de portar cualquier SP, default o función que use la hora del servidor:
+
+```sql
+SELECT GETDATE(), GETUTCDATE(), CURRENT_TIMEZONE();   -- en el SQL Server origen
+```
+
+Si el SQL Server corre en hora local (ej. `(UTC-06:00) Guadalajara, Mexico City, Monterrey`) y Cloud SQL
+PostgreSQL en UTC (su default), `now()`/`localtimestamp`/`current_timestamp` en PL/pgSQL quedan desfasados.
+Fijar la zona explícitamente en lugar de depender del timezone del servidor:
+
+```sql
+v_fecha_act timestamp := (now() at time zone 'America/Mexico_City')::timestamp;  -- equivalente a GETDATE()
+```
+
+`DateTime.Now` en la API depende del `TZ` del contenedor (`ENV TZ=America/Mexico_City` en el Dockerfile);
+la imagen debe traer `tzdata` (verificar con `docker run --rm -e TZ=America/Mexico_City --entrypoint date <imagen>`).
 
 ### 1.4 IEntityTypeConfiguration<T>
 
@@ -71,14 +117,16 @@ Agregar el nombre SQL Server a `SKIP_SQL_TABLES` en el script.
 ### 2.1 Estructura de directorios
 
 ```
+.gitlab/
+  CODEOWNERS                   # revision obligatoria del DBA (ver 2.7)
 db/
   flyway.conf
   roles/
-    00_roles_y_permisos.sql
+    00_roles_y_permisos.sql      # roles + TODOS los grants (ver 2.3)
   migrations/
-    V001__baseline_schema.sql
-    V002__...sql               # (opcional, reservar para proc. almacenados si aplica)
-    V003__grant_permissions.sql
+    V001__baseline_schema.sql    # solo esquema, sin grants
+    repeatable/
+      procedures/R__*.sql         # procedimientos/funciones PL/pgSQL (ver 2.5)
 ```
 
 ### 2.2 flyway.conf
@@ -95,6 +143,9 @@ flyway.initSql=SET ROLE db_creator;
 `initSql=SET ROLE db_creator` hace que Flyway ejecute cada migración como ese rol, garantizando que las tablas queden owned por `db_creator`.
 
 ### 2.3 Roles — 00_roles_y_permisos.sql (idempotente)
+
+Lo corre el DBA con superusuario **antes** de la primera migración. Lleva la creación
+de roles y los default privileges; no lleva `GRANT ... ON ALL TABLES` (ver 2.6).
 
 ```sql
 DO $$ BEGIN
@@ -118,11 +169,18 @@ GRANT USAGE ON SCHEMA public TO usr_app_role, dev_team, usr_dba_role;
 -- Auto-grants para tablas futuras creadas por db_creator
 ALTER DEFAULT PRIVILEGES FOR ROLE db_creator IN SCHEMA public
   GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO usr_app_role;
-ALTER DEFAULT PRIVILEGES FOR ROLE db_creator IN SCHEMA PUBLIC
+ALTER DEFAULT PRIVILEGES FOR ROLE db_creator IN SCHEMA public
   GRANT SELECT ON TABLES TO dev_team, usr_dba_role;
+
+-- Auto-grants para secuencias futuras (las columnas identity las necesitan)
+ALTER DEFAULT PRIVILEGES FOR ROLE db_creator IN SCHEMA public
+  GRANT USAGE, SELECT ON SEQUENCES TO usr_app_role;
 
 -- NOTA: GRANT usr_app_role TO <usuario> es paso MANUAL del DBA. NO va aquí.
 ```
+
+`ALTER DEFAULT PRIVILEGES` solo alcanza objetos **futuros**. Cubre lo que Flyway cree
+después, que es el caso normal; lo que ya existía se resuelve en 2.6.
 
 ### 2.4 V001 — convenciones de esquema
 
@@ -130,18 +188,18 @@ ALTER DEFAULT PRIVILEGES FOR ROLE db_creator IN SCHEMA PUBLIC
 - Timestamps: `timestamp without time zone` (nunca `timestamptz`)
 - Nombres: snake_case (generado por `UseSnakeCaseNamingConvention`)
 - FKs explícitas con `CONSTRAINT fk_... FOREIGN KEY (...) REFERENCES ...`
-- Al final del V001:
+- Al final, el bloque de grants sobre lo que acaba de crear:
 
 ```sql
--- Permisos sobre tablas ya creadas
+-- Permisos sobre tablas y secuencias recien creadas
 GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO usr_app_role;
 GRANT SELECT ON ALL TABLES IN SCHEMA public TO dev_team, usr_dba_role;
-
-ALTER DEFAULT PRIVILEGES FOR ROLE db_creator IN SCHEMA public
-  GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO usr_app_role;
-ALTER DEFAULT PRIVILEGES FOR ROLE db_creator IN SCHEMA public
-  GRANT SELECT ON TABLES TO dev_team, usr_dba_role;
+GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO usr_app_role;
 ```
+
+Esto repite los default privileges del archivo de roles, y es a propósito: V001 es el
+único punto donde el proyecto sabe que esas tablas ya existen. **Las migraciones
+posteriores no llevan grants** — para ellas los default privileges ya bastan.
 
 ### 2.5 Migraciones repeatables — GRANT EXECUTE obligatorio
 
@@ -171,14 +229,46 @@ GRANT EXECUTE ON PROCEDURE mi_procedimiento(variadic text[]) TO usr_app_role;
 
 Aplica **solo a repeatables** (`R__*.sql`). Los versioned (`V__*.sql`) de tablas/secuencias ya tienen sus grants en el baseline.
 
-### 2.6 V003 — grant explícito para ambientes con V001 como baseline
+### 2.6 Ambientes con V001 como baseline — grant manual del DBA
 
-Para ambientes donde V001 ya existía y se marcó como baseline, los `ALTER DEFAULT PRIVILEGES` de V001 no otorgaron permisos en tablas existentes. Crear `V003__grant_permissions.sql` con `GRANT ... ON ALL TABLES`:
+Cuando el esquema ya existía y se registró con `baseline-*-db`, V001 nunca se ejecutó,
+así que su bloque de grants tampoco. Y los `ALTER DEFAULT PRIVILEGES` del archivo de
+roles solo alcanzan tablas futuras. Resultado: las tablas existentes se quedan sin
+permisos y la API falla con `permission denied for table ...`.
+
+**No se arregla con una migración de grants** (`V002__grant_permissions.sql` y
+parecidas): sería una tercera copia del bloque, dentro de Flyway, que corre como
+`db_creator` y no como superusuario. Es paso manual del DBA, como el `GRANT
+usr_app_role TO <usuario>`:
 
 ```sql
 GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO usr_app_role;
 GRANT SELECT ON ALL TABLES IN SCHEMA public TO dev_team, usr_dba_role;
+GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO usr_app_role;
 ```
+
+Orden en un ambiente con esquema preexistente: roles → `baseline-*-db` → grants de
+arriba → `migrate-*-db`. Documentarlo en el `db/README.md` del proyecto; no meterlo al
+archivo de roles, que describe el estado inicial y no el remiendo de un baseline.
+
+Si un proyecto ya tiene en el repo una migración de grants aplicada en algún ambiente,
+se puede borrar: la plantilla de CI corre `flyway repair` antes de `migrate`, que
+reconcilia el historial cuando falta un archivo. Verificar con `flyway info` después.
+
+### 2.7 CODEOWNERS — revisión obligatoria del DBA
+
+Todo proyecto migrado lleva `.gitlab/CODEOWNERS` (misma ruta que `auth` y `suite`) con exactamente este contenido:
+
+```
+# Todo cambio de esquema de base de datos requiere revision del equipo DBA.
+
+[Base de datos] @human-groups/DBA
+/db/migrations/
+/db/flyway.conf
+```
+
+Así cualquier MR que toque migraciones (incluidos los `R__` de `db/migrations/repeatable/`) o `flyway.conf`
+requiere aprobación de `@human-groups/DBA`. Crear el archivo en la misma rama de la migración, no después.
 
 ---
 
@@ -496,10 +586,11 @@ psql -h 127.0.0.1 -p 5432 -U $PG_USER -l
 - [ ] `.csproj` con Npgsql, sin SqlServer packages
 - [ ] `UseNpgsql().UseSnakeCaseNamingConvention()` en DI
 - [ ] `ConfigureConventions` mapeando DateTime a `timestamp without time zone`
-- [ ] `db/roles/00_roles_y_permisos.sql` idempotente, sin GRANT rol a usuario
+- [ ] `db/roles/00_roles_y_permisos.sql` idempotente, con los default privileges, sin GRANT rol a usuario
 - [ ] `db/flyway.conf` con `initSql=SET ROLE db_creator`
 - [ ] `V001__baseline_schema.sql` con identity, timestamp without tz, FK, y grants al final
-- [ ] `V003__grant_permissions.sql` para ambientes con V001-como-baseline
+- [ ] Ninguna migración de grants aparte de V001; migraciones posteriores sin `GRANT` sobre tablas
+- [ ] En ambientes con baseline: grants sobre tablas existentes corridos a mano por el DBA (2.6) y documentados en `db/README.md`
 - [ ] `db/scripts/requirements.txt` con pymssql==2.4.1
 - [ ] `db/scripts/setup_env.sh` en `.gitignore`
 - [ ] `to_snake()` con fix de prefijo `id`
@@ -513,3 +604,6 @@ psql -h 127.0.0.1 -p 5432 -U $PG_USER -l
 - [ ] No hay stored procedures en el proyecto (verificar: `grep -r "CREATE PROCEDURE" source/`)
 - [ ] Cada `R__*.sql` con función/procedimiento termina con `GRANT EXECUTE ON FUNCTION/PROCEDURE ... TO usr_app_role`
 - [ ] Variables `DEV_DB_NAME` / `PRE_DB_NAME` / `PROD_DB_NAME` definidas en GitLab CI/CD
+- [ ] `.gitlab/CODEOWNERS` con la sección `[Base de datos] @human-groups/DBA` para `/db/migrations/` y `/db/flyway.conf`
+- [ ] `UnspecifiedKindDateTimeConverter` aplicado en `ConfigureConventions` (fechas `Kind=Utc` no revientan)
+- [ ] Zona de `GETDATE()` del SQL Server origen verificada; PL/pgSQL usa `now() at time zone '<zona>'`, no `localtimestamp`
