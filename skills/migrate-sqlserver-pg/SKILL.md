@@ -166,6 +166,11 @@ END $$;
 -- Permisos sobre schema public
 GRANT USAGE ON SCHEMA public TO usr_app_role, dev_team, usr_dba_role;
 
+-- Flyway corre con SET ROLE db_creator (ver 2.2). Desde PostgreSQL 15 el schema
+-- public ya no trae CREATE para PUBLIC, solo para el dueño de la BD, así que
+-- db_creator lo necesita explícito o ni la tabla de historial puede crear.
+GRANT CREATE ON SCHEMA public TO db_creator;
+
 -- Auto-grants para tablas futuras creadas por db_creator
 ALTER DEFAULT PRIVILEGES FOR ROLE db_creator IN SCHEMA public
   GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO usr_app_role;
@@ -181,6 +186,23 @@ ALTER DEFAULT PRIVILEGES FOR ROLE db_creator IN SCHEMA public
 
 `ALTER DEFAULT PRIVILEGES` solo alcanza objetos **futuros**. Cubre lo que Flyway cree
 después, que es el caso normal; lo que ya existía se resuelve en 2.6.
+
+**El `GRANT CREATE` a `db_creator` no es opcional en PG 15+.** Sin él el job falla antes
+de la primera migración, creando la tabla de historial:
+
+```
+ERROR: Failed to execute script
+SQL State  : 42501
+Message    : ERROR: permission denied for schema public
+```
+
+Engaña porque Flyway conecta con un usuario que sí puede crear (`postgres` en el CI,
+el usuario de migración en Cloud SQL), pero `initSql` baja la sesión a `db_creator`,
+que no hereda nada de él. Verificarlo en cualquier ambiente:
+
+```sql
+SELECT has_schema_privilege('db_creator', 'public', 'CREATE');  -- tiene que dar true
+```
 
 ### 2.4 V001 — convenciones de esquema
 
@@ -587,6 +609,7 @@ psql -h 127.0.0.1 -p 5432 -U $PG_USER -l
 - [ ] `UseNpgsql().UseSnakeCaseNamingConvention()` en DI
 - [ ] `ConfigureConventions` mapeando DateTime a `timestamp without time zone`
 - [ ] `db/roles/00_roles_y_permisos.sql` idempotente, con los default privileges, sin GRANT rol a usuario
+- [ ] `GRANT CREATE ON SCHEMA public TO db_creator` presente (`has_schema_privilege('db_creator','public','CREATE')` da true) — sin esto Flyway falla en PG 15+
 - [ ] `db/flyway.conf` con `initSql=SET ROLE db_creator`
 - [ ] `V001__baseline_schema.sql` con identity, timestamp without tz, FK, y grants al final
 - [ ] Ninguna migración de grants aparte de V001; migraciones posteriores sin `GRANT` sobre tablas
