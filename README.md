@@ -34,7 +34,7 @@ Cubre:
 - Roles y esquema Flyway (db_creator, usr_app_role, V001 y dónde van los permisos)
 - Script Python de migración de datos (to_snake, coerciones de tipos, SKIP_SQL_TABLES)
 - CI/CD GitLab con Cloud SQL Auth Proxy
-- Runbook operacional y checklist de 24 puntos
+- Runbook operacional y checklist de 29 puntos
 
 Ver: [skills/migrate-sqlserver-pg/SKILL.md](skills/migrate-sqlserver-pg/SKILL.md)
 

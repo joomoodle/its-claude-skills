@@ -296,6 +296,59 @@ requiere aprobación de `@human-groups/DBA`. Crear el archivo en la misma rama d
 
 ## Fase 3 — Script Python de migración de datos
 
+### 3.0 Antes de nada: confirmar instancias y acceso real
+
+**Verificar el motor de cada instancia antes de apuntarle nada.** Los nombres
+engañan: una instancia llamada `<proyecto>-pre` puede ser la de SQL Server (el
+origen) y no la de PostgreSQL. Apuntar Flyway ahí falla de forma confusa, en el
+handshake, sin decir que del otro lado hay otro motor.
+
+```bash
+gcloud sql instances describe <instancia> --project=<proyecto> \
+  --format="value(connectionName,databaseVersion,state)"
+```
+
+**Separar tres cosas que se confunden al pedir accesos:**
+
+| Capa | Cómo se ve que falta |
+|------|----------------------|
+| IAM / red (`cloudsql.instances.connect`) | el proxy no levanta o no autoriza |
+| Login del motor | el proxy sí conecta y el motor responde, pero rechaza el usuario |
+| Permisos dentro de la BD | entra, pero no ve tablas o no puede insertar |
+
+En SQL Server el segundo caso da `Login failed for user '...' (Error 18456)`.
+Eso **no** es un problema de IAM: el proxy ya conectó. Pedir "acceso a la
+instancia" cuando lo que falta es un login del motor manda el ticket al equipo
+equivocado. Un `describe` que funciona mientras `sql instances list` da 403
+indica un permiso dado sobre esa instancia en concreto, no sobre el proyecto.
+
+**Permisos que el usuario de migración necesita en PostgreSQL:**
+
+| Permiso | Para qué | Si falta |
+|---------|----------|----------|
+| `INSERT` en las tablas | la carga | no hay migración |
+| `UPDATE` en las secuencias | `setval()` | revienta al reposicionar (ver 3.12) |
+| `TRUNCATE` | solo `--fresh` | no se puede rehacer la carga |
+| Miembro de `db_creator` | `ALTER TABLE` de 3.6 y del owner | revienta ahí |
+
+Ojo con la segunda: **`setval()` requiere `UPDATE` sobre la secuencia, con
+`USAGE` no basta.** Es el permiso que el archivo de roles no otorga, porque los
+default privileges dan `USAGE, SELECT`.
+
+Y las dos últimas pueden no hacer falta: si V001 declara las columnas de
+auditoría como `NULL` y las tablas ya son de `db_creator`, los `ALTER TABLE` de
+3.6 y del paso de owner no encuentran filas que tocar y no se emiten. Conviene
+comprobarlo en lugar de suponerlo:
+
+```sql
+SELECT count(*) FROM information_schema.columns
+ WHERE table_schema='public' AND is_nullable='NO'
+   AND column_name = ANY(ARRAY['id_usuario_act','fecha_act','ip_act','mac_address_act','fecha_fin']);
+SELECT count(*) FROM pg_tables WHERE schemaname='public' AND tableowner <> 'db_creator';
+```
+
+Ambos en cero, el script corre sin ser miembro de `db_creator`.
+
 ### 3.1 Requisitos
 
 ```
@@ -378,6 +431,20 @@ SKIP_SQL_TABLES: set[str] = {
 }
 ```
 
+El script omite con un mensaje las tablas que no existen en PostgreSQL, así que
+una tabla del origen que V001 no cubra **se queda fuera en silencio**. Antes del
+corte hay que revisar si alguna de esas trae datos:
+
+```sql
+-- En el origen. Comparar contra las tablas que crea V001.
+SELECT TABLE_SCHEMA, TABLE_NAME FROM INFORMATION_SCHEMA.TABLES
+ WHERE TABLE_TYPE='BASE TABLE' ORDER BY 1,2;
+```
+
+Calificar siempre el esquema: las tablas de herramienta suelen vivir fuera de
+`dbo` (p. ej. un esquema `flyway`), y un `SELECT` sin esquema devuelve
+`Invalid object name`, que se confunde con falta de permisos.
+
 ### 3.6 Columnas de auditoría — relajar NOT NULL antes de migrar
 
 Filas históricas en SQL Server pueden tener NULL en columnas de auditoría incluso si el esquema PG las define NOT NULL.
@@ -457,6 +524,17 @@ pg_cur.execute("""
 | `--create-schema` | Aplica roles y V001 si PG no tiene tablas |
 | `--fresh` | TRUNCATE RESTART IDENTITY CASCADE en PG antes de migrar |
 
+**`--verify` tiene que respetar `SKIP_SQL_TABLES`.** Si no, cada tabla omitida a
+propósito se reporta como discrepancia, la verificación termina siempre en rojo
+y deja de servir como semáforo — que es justo para lo que existe:
+
+```python
+for sql_table in TABLE_ORDER:
+    if sql_table in SKIP_SQL_TABLES:
+        print(f"  OMITIDA    {sql_table:<34} (en SKIP_SQL_TABLES)")
+        continue
+```
+
 ### 3.10 Orden de ejecución típico (primera vez)
 
 ```bash
@@ -488,6 +566,61 @@ python db/scripts/migrate_data.py --verify
 
 - **`rel_usuarios_perfil_movil_tbl`**: SQL=68, PG=66 — 2 filas huérfanas de FK (esperado).
 - Tablas con owned types en `SKIP_SQL_TABLES`: requieren construcción manual del JSON para `jsonb`.
+
+### 3.12 Secuencias: lo que `--verify` no puede ver
+
+La carga conserva los identificadores del origen, o sea que inserta con id
+explícito. Eso **no avanza la secuencia**: se queda en su valor inicial. El
+primer alta de la API pide el siguiente id, recibe uno ocupado y choca contra la
+PK.
+
+**Cotejar conteos no lo detecta**, porque los números cuadran igual. El síntoma
+aparece después, en el primer uso real del ambiente. Por eso la verificación de
+secuencias va aparte de `--verify` y no se puede dar por hecha.
+
+Consulta de diagnóstico, de solo lectura:
+
+```sql
+WITH identidades AS (
+    SELECT c.relname AS tabla,
+           a.attname AS columna,
+           split_part(pg_get_serial_sequence(c.relname, a.attname), '.', 2) AS secuencia,
+           (xpath('/row/max/text()', query_to_xml(
+               format('SELECT COALESCE(MAX(%I),0) AS max FROM public.%I', a.attname, c.relname),
+               false, true, '')))[1]::text::bigint AS max_id
+    FROM   pg_class c
+    JOIN   pg_attribute a ON a.attrelid = c.oid AND a.attidentity <> ''
+    WHERE  c.relkind = 'r' AND c.relnamespace = 'public'::regnamespace
+)
+SELECT i.tabla, i.columna, i.max_id,
+       COALESCE(s.last_value + 1, s.start_value) AS siguiente_id,
+       CASE WHEN COALESCE(s.last_value + 1, s.start_value) > i.max_id
+            THEN 'OK' ELSE 'CHOCA CON LA PK' END AS estado
+FROM   identidades i
+JOIN   pg_sequences s ON s.schemaname='public' AND s.sequencename = i.secuencia
+ORDER  BY i.tabla;
+```
+
+`pg_sequences` **no expone `is_called`**; `last_value` viene `NULL` si la
+secuencia nunca se usó, de ahí el `COALESCE` con `start_value`.
+
+Conviene dejarlo como un solo script que diagnostica **y** corrige, idempotente,
+en lugar de uno para revisar y otro para arreglar: evita un segundo ticket
+cuando algo sale mal. La corrección es `setval()`, con dos casos:
+
+```sql
+-- tabla con filas: el siguiente sera v_max + 1
+PERFORM setval(secuencia, v_max, true);
+-- tabla vacia: is_called = false para que entregue el primero
+PERFORM setval(secuencia, 1, false);
+```
+
+**`setval()` no es transaccional: un `ROLLBACK` no lo deshace.** Por eso un
+script que corrige secuencias se prueba contra una BD desechable (un
+`postgres:15` en Docker con V001 aplicada y filas insertadas con id explícito),
+nunca contra el ambiente real "a ver si funciona". Hay que ejercitar los tres
+caminos: secuencia atrasada que se corrige, segunda corrida que no escribe nada,
+y tabla vacía.
 
 ---
 
@@ -675,7 +808,11 @@ psql -h 127.0.0.1 -p 5432 -U $PG_USER -l
 - [ ] `SKIP_SQL_TABLES` con owned-type tables
 - [ ] `_relax_audit_not_null()` ejecutado antes de datos
 - [ ] `pg_column_types()` para coerción bool→int selectiva
-- [ ] `--verify` pasa con 0 discrepancias (excepto huérfanos FK conocidos)
+- [ ] `--verify` pasa con 0 discrepancias (excepto huérfanos FK conocidos) y respeta `SKIP_SQL_TABLES`
+- [ ] Motor de cada instancia confirmado con `gcloud sql instances describe` (la de origen suele tener un nombre que parece la de destino)
+- [ ] Usuario de migración con `UPDATE` sobre las secuencias, no solo `USAGE`
+- [ ] Tablas del origen que V001 no cubre: revisadas, y confirmado que las que traen datos quedan fuera a propósito
+- [ ] Secuencias verificadas **después** de cargar (3.12); el cotejo de conteos no las cubre
 - [ ] Build .NET pasa (dotnet build, dotnet test)
 - [ ] validate-migrations en CI pasa (Flyway contra postgres efímero)
 - [ ] No hay stored procedures en el proyecto (verificar: `grep -r "CREATE PROCEDURE" source/`)
