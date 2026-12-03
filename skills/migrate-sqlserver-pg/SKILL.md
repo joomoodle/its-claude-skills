@@ -504,11 +504,11 @@ validate-migrations:
   services:
     - name: postgres:15
       alias: postgres
-      variables:
-        POSTGRES_DB: NombreDB
-        POSTGRES_USER: postgres
-        POSTGRES_PASSWORD: postgres
+  # POSTGRES_* va a nivel de job, NO dentro del service (ver nota abajo)
   variables:
+    POSTGRES_DB: NombreDB
+    POSTGRES_USER: postgres
+    POSTGRES_PASSWORD: postgres
     FLYWAY_CONFIG_FILES: db/flyway.conf
     FLYWAY_URL: "jdbc:postgresql://postgres:5432/NombreDB"
     FLYWAY_USER: postgres
@@ -526,6 +526,28 @@ validate-migrations:
     - flyway -connectRetries=15 migrate
     - flyway validate
     - flyway info
+```
+
+**`POSTGRES_DB` tiene que ser variable del job, no del service.** Las de
+`services[].variables` solo existen dentro del contenedor de postgres; el
+`before_script` corre en el contenedor del job, donde `$POSTGRES_DB` queda
+**vacío**. Y `psql -d ""` no falla: conecta a la BD por defecto, que es el nombre
+del usuario (`postgres`). Resultado: los roles se aplican a la BD `postgres`
+mientras Flyway migra la otra, y el job muere con
+
+```
+SQL State  : 42501
+Message    : ERROR: permission denied for schema public
+```
+
+Engaña el doble, porque el `psql` imprime `GRANT` y `ALTER DEFAULT PRIVILEGES`
+como si todo hubiera salido bien, y el `SET ROLE db_creator` de Flyway tampoco
+falla: **los roles son del cluster, pero los permisos sobre un schema son por
+base de datos**. Declaradas a nivel de job, las ve el `before_script` y además
+las hereda el service. Para comprobarlo desde el job:
+
+```bash
+psql ... -c "SELECT current_database(), has_schema_privilege('db_creator','public','CREATE');"
 ```
 
 ### 4.2 Plantilla Flyway + Cloud SQL Auth Proxy (stage: migrate)
