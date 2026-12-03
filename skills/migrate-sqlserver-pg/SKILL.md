@@ -576,6 +576,38 @@ psql ... -c "SELECT current_database(), has_schema_privilege('db_creator','publi
 
 Cada job hijo inyecta `DB_NAME: $DEV_DB_NAME` / `$PRE_DB_NAME` / `$PROD_DB_NAME`.
 
+**El `repair` antes de `migrate` tiene un costo que conviene decidir a conciencia.**
+Sirve para que el pipeline no se atore cuando se retira una migración del repo
+(la marca como borrada en `flyway_schema_history`), pero en la misma pasada
+**realinea los checksums**: si alguien edita una migración ya aplicada, Flyway la
+acepta en silencio en vez de fallar. O sea, la protección de checksum que
+justifica la regla «no se edita una migración aplicada» queda desactivada en los
+despliegues. Dos posturas válidas, pero hay que elegir una:
+
+- **Dejarlo** (lo de arriba): despliegues que no se atoran, a cambio de que el
+  checksum no proteja. Exige disciplina y revisión del DBA en el MR (ver 2.7).
+- **Quitarlo**: `migrate` falla ante cualquier migración editada o faltante, y el
+  `repair` se corre a mano cuando de verdad se quiso retirar algo.
+
+### 4.2.1 Elegir la versión de una migración nueva
+
+Una versión aplicada en cualquier ambiente queda **ocupada para siempre**, aunque
+su archivo ya no esté en el repo. Mirar solo `db/migrations/` no alcanza: si se
+retiró un archivo, el repo sugiere una versión que el historial ya usó.
+
+La siguiente libre es `max(versiones del repo, versiones aplicadas en el ambiente
+más adelantado) + 1`. Para verlo:
+
+```bash
+flyway -url="jdbc:postgresql://127.0.0.1:5432/$PG_DB" -user=$PG_USER -password=$PG_PWD info
+```
+
+Conviene dejarlo como script en `db/scripts/` que compare las dos listas y falle
+con código 1, para poder usarlo en un hook o en CI. Casos que tiene que detectar:
+versión aplicada sin archivo en el repo, archivo que reusa una versión ocupada,
+dos archivos con la misma versión, y una migración sin aplicar por debajo de la
+última aplicada (Flyway la ignora como *out of order*).
+
 Nota: el proxy usa puerto `1435` para Cloud SQL PostgreSQL en CI (evita conflictos con postgres local). La `FLYWAY_URL` lleva ese puerto.
 
 ### 4.3 baseline-*-db (solo primera vez por ambiente)
